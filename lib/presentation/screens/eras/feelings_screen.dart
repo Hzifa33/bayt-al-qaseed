@@ -718,7 +718,6 @@ class _FeelingDetailScreenState extends ConsumerState<FeelingDetailScreen> {
                             PoemReaderScreen(
                               poemId: hit.poemId,
                               initialVerseIndex: hit.matchedVerseIndex,
-                              isRawVerseIndex: true,
                               highlightMatchedVerseOnce: true,
                             ),
                           ),

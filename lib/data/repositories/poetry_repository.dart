@@ -975,7 +975,7 @@ class PoetryRepository {
     if (_isCompactV6 && normQuery.isNotEmpty) {
       final tokens = ArabicNormalizer.tokenize(normQuery);
       if (tokens.isNotEmpty) {
-        final ftsQ = tokens.map((t) => t.length >= 2 ? '$t*' : t).join(' ');
+        final ftsQ = _buildPoetFtsQuery(tokens);
         final ftsWhere = <String>['poets_fts MATCH ?', ...where];
         final rows = _db.select(
           '''
@@ -1598,9 +1598,7 @@ class PoetryRepository {
         filter.meterIds.isEmpty &&
         filter.rhymeIds.isEmpty &&
         filter.themeIds.isEmpty) {
-      final poetFtsQuery = tokens
-          .map((t) => t.length >= 2 ? '$t*' : t)
-          .join(' ');
+      final poetFtsQuery = _buildPoetFtsQuery(tokens);
       final poetWhere = <String>['poets_fts MATCH ?'];
       final poetArgs = <Object?>[poetFtsQuery];
       if (filter.eraIds.isNotEmpty) {
@@ -1624,6 +1622,25 @@ class PoetryRepository {
         [...poetArgs, poetLimit],
       );
       matchedPoets.addAll(poetRows.map((r) => _mapPoet(r, includeBio: false)));
+    }
+
+    // Fast 100%-recall streaming search for Compact v6+ corpora with poems_body_fts
+    // (detail=none): streams ALL FTS5 candidates in sequential block_id order with
+    // zero-allocation 1-byte Arabic prefiltering, never truncating real matches!
+    if (filter.poetId == null && _isCompactV6 && _hasBodyFts) {
+      final (hits, hasMore) = _searchCompactBodyFts(
+        tokens: tokens,
+        filter: filter,
+        poemLimit: poemLimit,
+      );
+      sw.stop();
+      return SearchBundle(
+        query: rawQuery,
+        poems: hits,
+        poets: matchedPoets,
+        elapsedMs: sw.elapsedMicroseconds / 1000.0,
+        hasMore: hasMore,
+      );
     }
 
     final targetCount = poemLimit + 1;
@@ -1661,34 +1678,18 @@ class PoetryRepository {
         ORDER BY p.id ASC
         ''', args);
     } else {
-      final useBodyFts = _isCompactV6 && _hasBodyFts;
-      final ftsQuery = useBodyFts
-          ? _buildDetailNoneFtsQuery(
-              tokens: tokens,
-              matchPartialWords: filter.matchPartialWords,
-            )
-          : _buildCandidateFtsQuery(
-              tokens: tokens,
-              matchMode: filter.matchMode,
-              matchPartialWords: filter.matchPartialWords,
-            );
+      final ftsQuery = _buildCandidateFtsQuery(
+        tokens: tokens,
+        matchMode: filter.matchMode,
+        matchPartialWords: filter.matchPartialWords,
+      );
 
-      final candidateLimit = useBodyFts
-          ? (tokens.length >= 2
-                ? (targetCount * 7).clamp(900, 1600)
-                : (targetCount * 4).clamp(450, 900))
-          : filter.matchMode == SearchMatchMode.exactSequence
+      final candidateLimit = filter.matchMode == SearchMatchMode.exactSequence
           ? (targetCount * 2).clamp(260, 560)
           : (targetCount * 3).clamp(300, 620);
 
-      final ftsTable = useBodyFts
-          ? 'poems_body_fts'
-          : _isCompactV6
-          ? 'poems_title_fts'
-          : 'poems_fts';
-      final orderSql = useBodyFts
-          ? 'CASE WHEN p.verse_count <= 140 THEN 0 ELSE 1 END, p.is_free_verse ASC, p.has_diacritics DESC, p.verse_count DESC'
-          : _isCompactV6
+      final ftsTable = _isCompactV6 ? 'poems_title_fts' : 'poems_fts';
+      final orderSql = _isCompactV6
           ? 'bm25(poems_title_fts), p.verse_count DESC'
           : 'bm25(poems_fts, 2.5, 1.0, 1.5)';
 
@@ -1782,7 +1783,7 @@ class PoetryRepository {
         break;
       }
 
-      final (bestVerse, matchCount) = match;
+      final (bestVerse, matchCount, _) = match;
       hits.add(
         PoemSearchHit(
           poemId: r['id'] as int,
@@ -1812,23 +1813,389 @@ class PoetryRepository {
     );
   }
 
-  /// Builds a boolean-AND FTS5 query compatible with `detail=none` (no phrase `+` / quotes).
-  String _buildDetailNoneFtsQuery({
+  /// 100%-recall streaming full-corpus search over `poems_body_fts` (`detail=none`)
+  /// + `content_blocks` raw 1-byte Arabic slices.
+  ///
+  /// Key guarantees:
+  /// 1. Never truncates FTS5 candidates before verse verification — eliminates
+  ///    false zero-result queries on common multi-word phrases (e.g. "يا قلب اني",
+  ///    "لا اله الا الله", "يا ليل الصب").
+  /// 2. Streams FTS5 matches in natural ascending `rowid` (= sequential `block_id`)
+  ///    order with zero temp-sort overhead and a zero-allocation 1-byte Arabic
+  ///    prefilter so only matching poems are unpacked into UTF-16 strings.
+  /// 3. Prioritizes opening-verse/title matches (`poems_title_fts`) and includes
+  ///    an automatic zero-hit fallback for mid-word first tokens or non-standard
+  ///    character encodings.
+  (List<PoemSearchHit>, bool) _searchCompactBodyFts({
     required List<String> tokens,
+    required SearchFilter filter,
+    required int poemLimit,
+  }) {
+    final collectCap = poemLimit >= 50 ? poemLimit + 60 : poemLimit + 1;
+    final extraWhere = <String>[];
+    final extraArgs = <Object?>[];
+
+    if (filter.eraIds.isNotEmpty) {
+      final ph = List.filled(filter.eraIds.length, '?').join(',');
+      extraWhere.add('p.era_id IN ($ph)');
+      extraArgs.addAll(filter.eraIds);
+    }
+    if (filter.meterIds.isNotEmpty) {
+      final ph = List.filled(filter.meterIds.length, '?').join(',');
+      extraWhere.add('p.meter_id IN ($ph)');
+      extraArgs.addAll(filter.meterIds);
+    }
+    if (filter.rhymeIds.isNotEmpty) {
+      final ph = List.filled(filter.rhymeIds.length, '?').join(',');
+      extraWhere.add('p.rhyme_id IN ($ph)');
+      extraArgs.addAll(filter.rhymeIds);
+    }
+    if (filter.themeIds.isNotEmpty && _hasThemesTable) {
+      final ph = List.filled(filter.themeIds.length, '?').join(',');
+      extraWhere.add('p.theme_id IN ($ph)');
+      extraArgs.addAll(filter.themeIds);
+    }
+    final extraAndSql = extraWhere.isEmpty
+        ? ''
+        : ' AND ${extraWhere.join(' AND ')}';
+
+    final packedMatcher = ArabicPackedMatcher();
+    final packedPhrase = ArabicPackedMatcher.packNormalized(tokens.join(' '));
+    final packedTokens = [
+      for (final t in tokens) ArabicPackedMatcher.packNormalized(t),
+    ];
+    final wholeWord = !filter.matchPartialWords;
+    final isExactSeq = filter.matchMode == SearchMatchMode.exactSequence;
+
+    final verified = <_VerifiedPoemMatch>[];
+    final seenIds = <int>{};
+
+    final blockStmt = _db.prepare(
+      'SELECT data FROM content_blocks WHERE id = ?',
+    );
+    var activeBlockId = -1;
+    Uint8List? activeBlock;
+
+    Uint8List? getBlock(int blockId) {
+      if (blockId == activeBlockId && activeBlock != null) {
+        return activeBlock;
+      }
+      var block = _blockCache.get(blockId);
+      if (block == null) {
+        final bRows = blockStmt.select([blockId]);
+        if (bRows.isEmpty) return null;
+        final rawBlob = bRows.first['data'] as Uint8List;
+        block = ArabicCodec.decodeBlock(rawBlob, isRaw: _blocksAreRaw);
+        _blockCache.put(blockId, block);
+      }
+      activeBlockId = blockId;
+      activeBlock = block;
+      return block;
+    }
+
+    void verifyRow(Row r, {required bool titleBoost}) {
+      final poemId = r['id'] as int;
+      if (seenIds.contains(poemId)) return;
+
+      final blockId = r['block_id'] as int;
+      final offset = r['offset'] as int;
+      final length = r['length'] as int;
+      final block = getBlock(blockId);
+      if (block == null) return;
+
+      final couldMatch = isExactSeq
+          ? packedMatcher.couldMatchExactSequence(
+              block,
+              offset,
+              length,
+              packedPhrase,
+              wholeWord: wholeWord,
+            )
+          : packedMatcher.couldMatchSameVerse(
+              block,
+              offset,
+              length,
+              packedTokens,
+              wholeWord: wholeWord,
+            );
+      if (!couldMatch) return;
+
+      final body = ArabicCodec.unpack(block, offset, length);
+      final verses = Verse.parseBody(body);
+      final match = _matchVerseInPoem(
+        verses: verses,
+        tokens: tokens,
+        matchMode: filter.matchMode,
+        matchPartialWords: filter.matchPartialWords,
+      );
+      if (match == null) return;
+
+      seenIds.add(poemId);
+      final (bestVerse, matchCount, matchScore) = match;
+      verified.add(
+        _VerifiedPoemMatch(
+          poemId: poemId,
+          matchedVerse: bestVerse,
+          verseCount: verses.length,
+          matchingVersesCount: matchCount,
+          matchScore: matchScore,
+          isFreeVerse: (r['is_free_verse'] as int? ?? 0) == 1,
+          hasDiacritics: (r['has_diacritics'] as int? ?? 0) == 1,
+          titleBoost: titleBoost,
+        ),
+      );
+    }
+
+    void scanBodyCandidates(String? bodyFtsQuery) {
+      final String sql;
+      final List<Object?> args;
+      if (bodyFtsQuery == null) {
+        final whereSql = extraWhere.isEmpty
+            ? ''
+            : 'WHERE ${extraWhere.join(' AND ')}';
+        sql =
+            '''
+          SELECT p.id, p.block_id, p.offset, p.length, p.is_free_verse, p.has_diacritics
+          FROM poems p
+          $whereSql
+          ORDER BY p.id ASC
+          ''';
+        args = extraArgs;
+      } else {
+        // FTS5 naturally emits rowids in strictly ascending order, which equals
+        // sequential block_id order with zero SQLite temp B-tree sorting!
+        sql =
+            '''
+          SELECT p.id, p.block_id, p.offset, p.length, p.is_free_verse, p.has_diacritics
+          FROM poems_body_fts f
+          JOIN poems p ON p.id = f.rowid
+          WHERE poems_body_fts MATCH ?$extraAndSql
+          ''';
+        args = [bodyFtsQuery, ...extraArgs];
+      }
+
+      final stmt = _db.prepare(sql);
+      try {
+        final cursor = stmt.selectCursor(args);
+        while (cursor.moveNext()) {
+          verifyRow(cursor.current, titleBoost: false);
+          if (verified.length >= collectCap) break;
+        }
+      } finally {
+        stmt.dispose();
+      }
+    }
+
+    try {
+      // Pass 1: Instant opening-verse/title priority boost via poems_title_fts (detail=full)
+      if ((tokens.first.length >= 2 || !filter.matchPartialWords) &&
+          _tableExists('poems_title_fts')) {
+        try {
+          final titleFtsQuery = _buildCandidateFtsQuery(
+            tokens: tokens,
+            matchMode: filter.matchMode,
+            matchPartialWords: filter.matchPartialWords,
+          );
+          final titleLimit = poemLimit < 60 ? poemLimit + 1 : 60;
+          final titleRows = _db.select(
+            '''
+            SELECT p.id, p.block_id, p.offset, p.length, p.is_free_verse, p.has_diacritics
+            FROM poems_title_fts f
+            JOIN poems p ON p.id = f.rowid
+            WHERE poems_title_fts MATCH ?$extraAndSql
+            ORDER BY p.is_free_verse ASC, p.has_diacritics DESC, p.verse_count DESC
+            LIMIT ?
+            ''',
+            [titleFtsQuery, ...extraArgs, titleLimit],
+          );
+          for (final r in titleRows) {
+            verifyRow(r, titleBoost: true);
+            if (verified.length >= collectCap) break;
+          }
+        } catch (_) {
+          // Safe fallback straight to full-body FTS5 scan
+        }
+      }
+
+      // Pass 2: Full-body FTS5 streaming cursor with 100% recall
+      if (verified.length < collectCap) {
+        final primaryBodyQuery = _buildBodyFtsQuery(
+          tokens: tokens,
+          matchMode: filter.matchMode,
+          matchPartialWords: filter.matchPartialWords,
+        );
+        scanBodyCandidates(primaryBodyQuery);
+      }
+
+      // Pass 3: Zero-hit fallback for mid-word first tokens (e.g. "تني يا قلب اني")
+      // or non-standard first-token glyphs (e.g. Farsi Yeh in legacy index entries)
+      if (verified.isEmpty &&
+          isExactSeq &&
+          filter.matchPartialWords &&
+          tokens.length >= 2) {
+        final fbQuery = _buildBodyFtsQuery(
+          tokens: tokens.sublist(1),
+          matchMode: SearchMatchMode.exactSequence,
+          matchPartialWords: true,
+        );
+        if (fbQuery != null) {
+          final cntSql = extraWhere.isEmpty
+              ? 'SELECT COUNT(*) AS c FROM poems_body_fts WHERE poems_body_fts MATCH ?'
+              : 'SELECT COUNT(*) AS c FROM poems_body_fts f JOIN poems p ON p.id = f.rowid WHERE poems_body_fts MATCH ?$extraAndSql';
+          final fbCount =
+              (_db.select(cntSql, [fbQuery, ...extraArgs]).first['c']
+                  as int?) ??
+              0;
+          if (fbCount > 0 && fbCount <= 6000) {
+            scanBodyCandidates(fbQuery);
+          }
+        }
+      }
+    } finally {
+      blockStmt.dispose();
+    }
+
+    if (verified.isEmpty) {
+      return (const <PoemSearchHit>[], false);
+    }
+
+    final hasMore = verified.length > poemLimit;
+
+    // Rank verified matches by relevance & editorial quality
+    verified.sort((a, b) {
+      if (a.titleBoost != b.titleBoost) return a.titleBoost ? -1 : 1;
+      if (a.matchScore != b.matchScore) {
+        return b.matchScore.compareTo(a.matchScore);
+      }
+      if (a.isFreeVerse != b.isFreeVerse) return a.isFreeVerse ? 1 : -1;
+      if (a.hasDiacritics != b.hasDiacritics) {
+        return a.hasDiacritics ? -1 : 1;
+      }
+      final aNormalLen = a.verseCount <= 140 ? 0 : 1;
+      final bNormalLen = b.verseCount <= 140 ? 0 : 1;
+      if (aNormalLen != bNormalLen) return aNormalLen.compareTo(bNormalLen);
+      if (a.matchingVersesCount != b.matchingVersesCount) {
+        return b.matchingVersesCount.compareTo(a.matchingVersesCount);
+      }
+      return a.poemId.compareTo(b.poemId);
+    });
+
+    final top = verified.length > poemLimit
+        ? verified.sublist(0, poemLimit)
+        : verified;
+
+    // Single batch metadata hydration for ONLY the final displayed poems (<= 200)
+    final ids = [for (final m in top) m.poemId];
+    final placeholders = List.filled(ids.length, '?').join(',');
+    final metaRows = _db.select('''
+      SELECT p.id, p.poet_id, $_poetDisplayCol AS poet_name,
+             e.name AS era_name, m.name AS meter_name, $_rhymeDisplayCol AS rhyme_name,
+             p.title
+      FROM poems p
+      JOIN poets pt ON pt.id = p.poet_id
+      JOIN eras e ON e.id = p.era_id
+      JOIN meters m ON m.id = p.meter_id
+      JOIN rhymes r ON r.id = p.rhyme_id
+      WHERE p.id IN ($placeholders)
+      ''', ids);
+    final metaById = <int, Row>{for (final r in metaRows) r['id'] as int: r};
+
+    final hits = <PoemSearchHit>[];
+    for (final m in top) {
+      final meta = metaById[m.poemId];
+      if (meta == null) continue;
+      hits.add(
+        PoemSearchHit(
+          poemId: m.poemId,
+          poetId: meta['poet_id'] as int,
+          poetName: meta['poet_name'] as String,
+          eraName: meta['era_name'] as String,
+          meterName: meta['meter_name'] as String,
+          rhymeName: meta['rhyme_name'] as String,
+          title: meta['title'] as String,
+          verseCount: m.verseCount,
+          matchedVerseIndex: m.matchedVerse.index,
+          matchedSadr: m.matchedVerse.sadr,
+          matchedAjuz: m.matchedVerse.ajuz,
+          matchedExtraHemistichs: m.matchedVerse.extraHemistichs,
+          matchingVersesCount: m.matchingVersesCount,
+        ),
+      );
+    }
+    return (hits, hasMore);
+  }
+
+  /// Builds a safe FTS5 poet-name query handling optional Arabic definite article «ال».
+  String _buildPoetFtsQuery(List<String> tokens) {
+    return tokens
+        .map((t) {
+          if (t.length < 2) return t;
+          if (t.startsWith('ال') && t.length >= 4) {
+            final bare = t.substring(2);
+            return '($t* OR $bare*)';
+          }
+          return '($t* OR ال$t*)';
+        })
+        .join(' AND ');
+  }
+
+  /// Builds a precision, zero-false-negative FTS5 query compatible with
+  /// `poems_body_fts` (`detail=none`).
+  ///
+  /// Returns `null` when a direct scan over `poems` is safer and faster
+  /// (e.g., single 1-char partial query like "ا" where `ا*` would expand
+  /// 40,000+ dictionary terms in SQLite).
+  String? _buildBodyFtsQuery({
+    required List<String> tokens,
+    required SearchMatchMode matchMode,
     required bool matchPartialWords,
   }) {
+    if (tokens.isEmpty) return null;
+
     if (!matchPartialWords) {
       return tokens.join(' AND ');
     }
+
+    if (matchMode == SearchMatchMode.exactSequence) {
+      if (tokens.length == 1) {
+        final t = tokens.first;
+        if (t.length <= 1) return null;
+        final variants = _arabicFirstTokenVariants(t);
+        return '(${variants.map((v) => '$v*').join(' OR ')})';
+      }
+
+      // Multi-word contiguous sequence:
+      // - First token: clitic-prefixed exact words (NO trailing * since space follows!)
+      //   If len == 1 (e.g. "ا قلب اني"), omit from FTS5 and verify strictly in matcher.
+      // - Middle tokens: exact whole words ONLY (spaces on both sides!)
+      // - Last token: prefix wildcard `last*` (NO leading clitics since space precedes!)
+      //   If len == 1 and other clauses exist, omit from FTS5 to avoid 1-char wildcard blowup.
+      final parts = <String>[];
+      final first = tokens.first;
+      if (first.length >= 2) {
+        final variants = _arabicFirstTokenVariants(first);
+        parts.add('(${variants.join(' OR ')})');
+      }
+      for (var i = 1; i < tokens.length - 1; i++) {
+        parts.add(tokens[i]);
+      }
+      final last = tokens.last;
+      if (last.length >= 2) {
+        parts.add('$last*');
+      } else if (parts.isEmpty) {
+        return null;
+      }
+      return parts.join(' AND ');
+    }
+
+    // Same-verse flexible search with partial words
     final groups = <String>[];
     for (final t in tokens) {
-      if (t.length <= 1) {
-        groups.add('$t*');
-      } else {
-        final variants = _arabicFirstTokenVariants(t);
-        groups.add('(${variants.map((v) => '$v*').join(' OR ')})');
-      }
+      if (t.length <= 1) continue;
+      final variants = _arabicFirstTokenVariants(t);
+      groups.add('(${variants.map((v) => '$v*').join(' OR ')})');
     }
+    if (groups.isEmpty) return null;
     return groups.join(' AND ');
   }
 
@@ -1873,23 +2240,44 @@ class PoetryRepository {
   List<String> _arabicFirstTokenVariants(String token) {
     final variants = <String>{token};
     if (token.startsWith('ال') && token.length >= 3) {
-      variants.add('و$token');
-      variants.add('ف$token');
-      variants.add('ب$token');
-      variants.add('ك$token');
-      variants.add('ل${token.substring(1)}');
+      final withoutAlef = token.substring(1); // ل...
+      variants.addAll([
+        'و$token',
+        'ف$token',
+        'ب$token',
+        'ك$token',
+        'ل$withoutAlef',
+        'ول$withoutAlef',
+        'فل$withoutAlef',
+        'وب$token',
+        'فب$token',
+        'وك$token',
+      ]);
     } else if (token.length >= 2) {
-      variants.add('ال$token');
-      variants.add('وال$token');
-      variants.add('و$token');
-      variants.add('ف$token');
-      variants.add('ب$token');
-      variants.add('ل$token');
+      variants.addAll([
+        'ال$token',
+        'وال$token',
+        'فال$token',
+        'بال$token',
+        'كال$token',
+        'لل$token',
+        'و$token',
+        'ف$token',
+        'ب$token',
+        'ل$token',
+        'ك$token',
+        'ا$token',
+        'س$token',
+        'وب$token',
+        'فب$token',
+        'ول$token',
+        'فل$token',
+      ]);
     }
     return variants.toList(growable: false);
   }
 
-  (Verse, int)? _matchVerseInPoem({
+  (Verse, int, int)? _matchVerseInPoem({
     required List<Verse> verses,
     required List<String> tokens,
     required SearchMatchMode matchMode,
@@ -1974,7 +2362,7 @@ class PoetryRepository {
     }
 
     if (bestVerse == null) return null;
-    return (bestVerse, matchCount);
+    return (bestVerse, matchCount, bestScore);
   }
 
   Poet _mapPoet(Row r, {bool includeBio = true}) {
@@ -2081,4 +2469,26 @@ class PoetDetailBundle {
   final List<Meter> meters;
   final List<Rhyme> rhymes;
   final List<PoemSummary> poems;
+}
+
+class _VerifiedPoemMatch {
+  const _VerifiedPoemMatch({
+    required this.poemId,
+    required this.matchedVerse,
+    required this.verseCount,
+    required this.matchingVersesCount,
+    required this.matchScore,
+    required this.isFreeVerse,
+    required this.hasDiacritics,
+    required this.titleBoost,
+  });
+
+  final int poemId;
+  final Verse matchedVerse;
+  final int verseCount;
+  final int matchingVersesCount;
+  final int matchScore;
+  final bool isFreeVerse;
+  final bool hasDiacritics;
+  final bool titleBoost;
 }

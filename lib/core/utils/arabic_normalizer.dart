@@ -11,7 +11,7 @@ class ArabicNormalizer {
   ArabicNormalizer._();
 
   static final RegExp _tashkeelRe = RegExp(
-    r'[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]',
+    r'[\u0610-\u061A\u061C\u064B-\u065F\u0670\u06D6-\u06ED\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]',
   );
 
   static bool _isTashkeel(int c) =>
@@ -21,6 +21,7 @@ class ArabicNormalizer {
       (c >= 0x06D6 && c <= 0x06ED);
 
   static bool _isInvisibleFormat(int c) =>
+      c == 0x061C ||
       (c >= 0x200B && c <= 0x200F) ||
       (c >= 0x202A && c <= 0x202E) ||
       (c >= 0x2066 && c <= 0x2069) ||
@@ -62,6 +63,14 @@ class ArabicNormalizer {
     for (var i = 0; i < len; i++) {
       var c = input.codeUnitAt(i);
       if (_isTashkeel(c) || c == 0x0640 || _isInvisibleFormat(c)) continue;
+
+      // Expand Arabic Presentation Form Lam-Alef ligatures (ﻵ ﻶ ﻷ ﻸ ﻹ ﻺ ﻻ ﻼ)
+      if (c >= 0xFEF5 && c <= 0xFEFC) {
+        buf.writeCharCode(0x0644); // ل
+        buf.writeCharCode(0x0627); // ا
+        lastWasSpace = false;
+        continue;
+      }
 
       switch (c) {
         case 0x0623: // أ

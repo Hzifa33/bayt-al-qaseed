@@ -18,7 +18,7 @@ TMP_GZ = "qafiyah_db/bayt_qafiyah_merged_new.db.gz"
 
 # Match Dart ArabicNormalizer.normalize() 100% EXACTLY (preserving ؤ and ئ, stripping tashkeel/tatweel/zero-width marks)
 _DIACRITICS_RE = re.compile(
-    r"[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED\u0640\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]"
+    r"[\u0610-\u061A\u061C\u064B-\u065F\u0670\u06D6-\u06ED\u0640\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]"
 )
 _NON_ARABIC_RE = re.compile(r"[^\u0621-\u064A0-9\s]+")
 _MULTI_SPACE_RE = re.compile(r"\s+")
@@ -28,7 +28,17 @@ _TRANS = str.maketrans({
     "آ": "ا",
     "ٱ": "ا",
     "ى": "ي",
+    "ی": "ي",
     "ة": "ه",
+    "ک": "ك",
+    "ﻵ": "لا",
+    "ﻶ": "لا",
+    "ﻷ": "لا",
+    "ﻸ": "لا",
+    "ﻹ": "لا",
+    "ﻺ": "لا",
+    "ﻻ": "لا",
+    "ﻼ": "لا",
 })
 
 

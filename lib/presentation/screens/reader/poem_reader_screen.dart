@@ -62,7 +62,8 @@ class _PoemReaderScreenState extends ConsumerState<PoemReaderScreen> {
   int _inPoemMatchCursor = 0;
   int? _targetScrollIndex;
   int? _transientHighlightIndex;
-  int _lastBuiltVerse = 0;
+  int _scrollJobSeq = 0;
+  final Map<int, BuildContext> _mountedVerseContexts = {};
   Timer? _highlightTimer;
   String? _cachedHarmoniousKey;
   double? _cachedHarmoniousSize;
@@ -84,6 +85,8 @@ class _PoemReaderScreenState extends ConsumerState<PoemReaderScreen> {
     bool pulseTargetVerse = false,
   }) {
     _highlightTimer?.cancel();
+    _scrollJobSeq++;
+    _mountedVerseContexts.clear();
     final repo = ref.read(poetryRepositoryProvider);
     final poem = repo.getPoemById(poemId);
     _poem = poem;
@@ -95,14 +98,14 @@ class _PoemReaderScreenState extends ConsumerState<PoemReaderScreen> {
         : initialIndex;
     _targetScrollIndex = resolvedInitial;
     _transientHighlightIndex = null;
-    _lastBuiltVerse = 0;
 
     if (poem != null) {
       final adj = repo.getAdjacentPoemIds(poem.poetId, poem.id);
       _prevPoemId = adj.$1;
       _nextPoemId = adj.$2;
+      final jobSeq = _scrollJobSeq;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) return;
+        if (!mounted || jobSeq != _scrollJobSeq) return;
         ref
             .read(userDataProvider.notifier)
             .recordReading(poem, lastVerseIndex: resolvedInitial ?? 0);
@@ -110,6 +113,7 @@ class _PoemReaderScreenState extends ConsumerState<PoemReaderScreen> {
           _scrollToExactVerseCenter(
             targetIndex: resolvedInitial,
             pulseAfterCenter: pulseTargetVerse,
+            jobSeq: jobSeq,
           );
         }
       });
@@ -127,33 +131,102 @@ class _PoemReaderScreenState extends ConsumerState<PoemReaderScreen> {
     });
   }
 
+  BuildContext? _resolveMountedVerseContext(int targetIndex) {
+    final direct = _mountedVerseContexts[targetIndex];
+    if (direct != null && direct.mounted) return direct;
+    final keyed = _targetVerseKey.currentContext;
+    if (keyed != null && keyed.mounted && _targetScrollIndex == targetIndex) {
+      return keyed;
+    }
+    return null;
+  }
+
   /// Deterministically scrolls [targetIndex] into the exact vertical middle of
-  /// the reading viewport, even in 300+ verse poems with variable row heights.
+  /// the reading viewport, even in 1,000+ line free-verse or variable-height
+  /// poems, using live measured row heights and monotone bracketed convergence
+  /// (mathematically guaranteed never to oscillate or shake).
   void _scrollToExactVerseCenter({
     required int targetIndex,
     required bool pulseAfterCenter,
+    int? jobSeq,
     int attempt = 0,
+    double lowOffset = 0.0,
+    double lowVerse = 0.0,
+    bool hasLow = false,
+    double highOffset = double.infinity,
+    double highVerse = 0.0,
+    bool hasHigh = false,
+    int stallCount = 0,
   }) {
-    if (!mounted || !_scrollCtrl.hasClients || _poem == null) return;
+    final activeSeq = jobSeq ?? ++_scrollJobSeq;
+    if (!mounted ||
+        activeSeq != _scrollJobSeq ||
+        !_scrollCtrl.hasClients ||
+        _poem == null) {
+      return;
+    }
 
-    final targetCtx = _targetVerseKey.currentContext;
+    final targetCtx = _resolveMountedVerseContext(targetIndex);
     if (targetCtx != null) {
       Scrollable.ensureVisible(
         targetCtx,
         alignment: 0.5,
-        duration: Duration(milliseconds: attempt == 0 ? 320 : 220),
+        duration: Duration(milliseconds: attempt == 0 ? 280 : 200),
         curve: Curves.easeOutCubic,
       ).then((_) {
-        if (mounted && pulseAfterCenter) {
+        if (!mounted || activeSeq != _scrollJobSeq) return;
+        // One quiet post-settle correction if variable row heights shifted the
+        // target noticeably off vertical center during the scroll animation.
+        final postCtx = _resolveMountedVerseContext(targetIndex);
+        if (postCtx != null) {
+          final ro = postCtx.findRenderObject();
+          if (ro is RenderBox && ro.hasSize) {
+            final viewportH = MediaQuery.sizeOf(context).height;
+            final centerY =
+                ro.localToGlobal(Offset.zero).dy + ro.size.height / 2.0;
+            if ((centerY - viewportH * 0.5).abs() > 42.0) {
+              Scrollable.ensureVisible(
+                postCtx,
+                alignment: 0.5,
+                duration: const Duration(milliseconds: 140),
+                curve: Curves.easeOut,
+              ).then((_) {
+                if (mounted && activeSeq == _scrollJobSeq && pulseAfterCenter) {
+                  _startTransientPulse(targetIndex);
+                }
+              });
+              return;
+            }
+          }
+        }
+        if (pulseAfterCenter) {
           _startTransientPulse(targetIndex);
         }
       });
       return;
     }
 
-    if (attempt >= 12) {
+    if (attempt >= 16) {
       if (pulseAfterCenter) _startTransientPulse(targetIndex);
       return;
+    }
+
+    // Measure actual rendered heights and live index window of mounted verses
+    var minMounted = 1 << 30;
+    var maxMounted = -1;
+    var heightSum = 0.0;
+    var measuredCount = 0;
+
+    for (final entry in _mountedVerseContexts.entries) {
+      final ctx = entry.value;
+      if (!ctx.mounted) continue;
+      final ro = ctx.findRenderObject();
+      if (ro is RenderBox && ro.hasSize && ro.size.height > 0) {
+        heightSum += ro.size.height;
+        measuredCount++;
+        if (entry.key < minMounted) minMounted = entry.key;
+        if (entry.key > maxMounted) maxMounted = entry.key;
+      }
     }
 
     final settings = ref.read(readerSettingsProvider);
@@ -162,30 +235,121 @@ class _PoemReaderScreenState extends ConsumerState<PoemReaderScreen> {
         settings.fontSize *
         settings.poetryFont.scaleMultiplier *
         settings.poetryFont.baseHeight;
-    final estRowHeight = isStaggered
+    final fallbackRowHeight = _poem!.isFreeVerse
+        ? (scaledLine + 24.0)
+        : isStaggered
         ? (scaledLine * 2.0 + 28.0)
         : (scaledLine + 20.0);
+    final avgRowHeight = measuredCount > 0
+        ? (heightSum / measuredCount).clamp(24.0, 420.0)
+        : fallbackRowHeight;
+
     final viewport = _scrollCtrl.position.viewportDimension;
     final maxExtent = _scrollCtrl.position.maxScrollExtent;
+    final curOffset = _scrollCtrl.offset;
 
-    double nextOffset;
-    if (attempt == 0) {
-      nextOffset = (110.0 + targetIndex * estRowHeight - viewport * 0.45).clamp(
+    if (measuredCount == 0) {
+      final est = (110.0 + targetIndex * avgRowHeight - viewport * 0.45).clamp(
         0.0,
         maxExtent,
       );
-    } else {
-      final deltaVerses = targetIndex - _lastBuiltVerse;
-      final step = deltaVerses == 0 ? 0.0 : deltaVerses * estRowHeight * 0.85;
-      nextOffset = (_scrollCtrl.offset + step).clamp(0.0, maxExtent);
+      _scrollCtrl.jumpTo(est);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _scrollToExactVerseCenter(
+          targetIndex: targetIndex,
+          pulseAfterCenter: pulseAfterCenter,
+          jobSeq: activeSeq,
+          attempt: attempt + 1,
+          lowOffset: lowOffset,
+          lowVerse: lowVerse,
+          hasLow: hasLow,
+          highOffset: highOffset,
+          highVerse: highVerse,
+          hasHigh: hasHigh,
+          stallCount: stallCount,
+        );
+      });
+      return;
     }
 
-    _scrollCtrl.jumpTo(nextOffset);
+    final midMounted = (minMounted + maxMounted) / 2.0;
+
+    // Tighten monotone bounds so oscillation is mathematically impossible
+    var nextLowOffset = lowOffset;
+    var nextLowVerse = lowVerse;
+    var nextHasLow = hasLow;
+    var nextHighOffset = highOffset;
+    var nextHighVerse = highVerse;
+    var nextHasHigh = hasHigh;
+
+    if (targetIndex > maxMounted) {
+      if (!nextHasLow || curOffset >= nextLowOffset) {
+        nextLowOffset = curOffset;
+        nextLowVerse = midMounted;
+        nextHasLow = true;
+      }
+    } else if (targetIndex < minMounted) {
+      if (!nextHasHigh || curOffset <= nextHighOffset) {
+        nextHighOffset = curOffset;
+        nextHighVerse = midMounted;
+        nextHasHigh = true;
+      }
+    }
+
+    final double nextOffset;
+    if (nextHasLow &&
+        nextHasHigh &&
+        nextHighOffset > nextLowOffset + 2.0 &&
+        nextHighOffset.isFinite) {
+      // Bracketed from both sides: damped interpolation strictly shrinks bracket
+      final verseSpan = nextHighVerse - nextLowVerse;
+      final rawT = verseSpan > 0.5
+          ? (targetIndex - nextLowVerse) / verseSpan
+          : 0.5;
+      final t = rawT.clamp(0.2, 0.8);
+      nextOffset = (nextLowOffset + (nextHighOffset - nextLowOffset) * t).clamp(
+        0.0,
+        maxExtent,
+      );
+    } else if (attempt == 0 && curOffset <= 1.0 && targetIndex > maxMounted) {
+      // First jump from top using real measured row heights from verses 0..N
+      nextOffset = (110.0 + targetIndex * avgRowHeight - viewport * 0.45).clamp(
+        0.0,
+        maxExtent,
+      );
+    } else if (targetIndex > maxMounted) {
+      final estDelta = (targetIndex - midMounted) * avgRowHeight;
+      final step = estDelta < viewport * 0.45 ? viewport * 0.45 : estDelta;
+      nextOffset = (curOffset + step).clamp(0.0, maxExtent);
+    } else {
+      final estDelta = (midMounted - targetIndex) * avgRowHeight;
+      final step = estDelta < viewport * 0.45 ? viewport * 0.45 : estDelta;
+      nextOffset = (curOffset - step).clamp(0.0, maxExtent);
+    }
+
+    final moved = (nextOffset - curOffset).abs();
+    final nextStallCount = moved < 1.0 ? stallCount + 1 : 0;
+    if (nextStallCount >= 2) {
+      if (pulseAfterCenter) _startTransientPulse(targetIndex);
+      return;
+    }
+
+    if (moved >= 1.0) {
+      _scrollCtrl.jumpTo(nextOffset);
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _scrollToExactVerseCenter(
         targetIndex: targetIndex,
         pulseAfterCenter: pulseAfterCenter,
+        jobSeq: activeSeq,
         attempt: attempt + 1,
+        lowOffset: nextLowOffset,
+        lowVerse: nextLowVerse,
+        hasLow: nextHasLow,
+        highOffset: nextHighOffset,
+        highVerse: nextHighVerse,
+        hasHigh: nextHasHigh,
+        stallCount: nextStallCount,
       );
     });
   }
@@ -298,6 +462,8 @@ class _PoemReaderScreenState extends ConsumerState<PoemReaderScreen> {
 
   @override
   void dispose() {
+    _scrollJobSeq++;
+    _mountedVerseContexts.clear();
     _highlightTimer?.cancel();
     _inPoemSearchCtrl.dispose();
     _inPoemSearchFocus.dispose();
@@ -741,8 +907,16 @@ class _PoemReaderScreenState extends ConsumerState<PoemReaderScreen> {
               },
               child: SafeArea(
                 bottom: false,
-                child: ListView.builder(
-                  controller: _scrollCtrl,
+                child: NotificationListener<ScrollStartNotification>(
+                  onNotification: (notification) {
+                    if (notification.dragDetails != null) {
+                      // User started scrolling manually -> cancel any pending auto-jump
+                      _scrollJobSeq++;
+                    }
+                    return false;
+                  },
+                  child: ListView.builder(
+                    controller: _scrollCtrl,
                   cacheExtent: 900,
                   padding: EdgeInsets.fromLTRB(
                     12,
@@ -984,39 +1158,44 @@ class _PoemReaderScreenState extends ConsumerState<PoemReaderScreen> {
                     }
 
                     final verse = poem.verses[idx - 1];
-                    _lastBuiltVerse = verse.index;
                     final selected = _selectedIndices.contains(verse.index);
                     final isTransientPulse =
                         _transientHighlightIndex == verse.index;
                     final isTargetVerse = _targetScrollIndex == verse.index;
 
-                    return VerseRowWidget(
-                      key: isTargetVerse ? _targetVerseKey : null,
-                      verse: verse,
-                      font: settings.poetryFont,
-                      fontSize: harmoniousSize,
-                      layoutStyle: settings.verseLayout,
-                      showDiacritics: settings.showDiacritics,
-                      showVerseNumber: settings.showVerseNumbers,
-                      isSelected: selected,
-                      isHighlightedVerse:
-                          isTransientPulse ||
-                          (_inPoemSearchOpen &&
-                              _inPoemMatchIndices.contains(verse.index)),
-                      // Never split Arabic cursive words with inline TextSpan highlights
-                      searchHighlightQuery: null,
-                      onTap: () {
-                        if (_typographyPanelOpen) {
-                          setState(() => _typographyPanelOpen = false);
-                        } else if (inSelection) {
-                          _toggleVerseSelection(verse.index);
-                        } else {
-                          setState(() => _chromeVisible = !_chromeVisible);
-                        }
-                      },
-                      onLongPress: () => _toggleVerseSelection(verse.index),
+                    return _TrackedVerseSlot(
+                      key: ValueKey<int>(verse.index),
+                      verseIndex: verse.index,
+                      registry: _mountedVerseContexts,
+                      child: VerseRowWidget(
+                        key: isTargetVerse ? _targetVerseKey : null,
+                        verse: verse,
+                        font: settings.poetryFont,
+                        fontSize: harmoniousSize,
+                        layoutStyle: settings.verseLayout,
+                        showDiacritics: settings.showDiacritics,
+                        showVerseNumber: settings.showVerseNumbers,
+                        isSelected: selected,
+                        isHighlightedVerse:
+                            isTransientPulse ||
+                            (_inPoemSearchOpen &&
+                                _inPoemMatchIndices.contains(verse.index)),
+                        // Never split Arabic cursive words with inline TextSpan highlights
+                        searchHighlightQuery: null,
+                        onTap: () {
+                          if (_typographyPanelOpen) {
+                            setState(() => _typographyPanelOpen = false);
+                          } else if (inSelection) {
+                            _toggleVerseSelection(verse.index);
+                          } else {
+                            setState(() => _chromeVisible = !_chromeVisible);
+                          }
+                        },
+                        onLongPress: () => _toggleVerseSelection(verse.index),
+                      ),
                     );
                   },
+                ),
                 ),
               ),
             ),
@@ -1787,4 +1966,52 @@ class _ReaderCreateCollectionDialogState
       ],
     );
   }
+}
+
+/// Lightweight lifecycle tracker that registers each currently mounted verse's
+/// [BuildContext] so the reader can measure real row heights and converge to
+/// any target verse deterministically without oscillation.
+class _TrackedVerseSlot extends StatefulWidget {
+  const _TrackedVerseSlot({
+    super.key,
+    required this.verseIndex,
+    required this.registry,
+    required this.child,
+  });
+
+  final int verseIndex;
+  final Map<int, BuildContext> registry;
+  final Widget child;
+
+  @override
+  State<_TrackedVerseSlot> createState() => _TrackedVerseSlotState();
+}
+
+class _TrackedVerseSlotState extends State<_TrackedVerseSlot> {
+  @override
+  void initState() {
+    super.initState();
+    widget.registry[widget.verseIndex] = context;
+  }
+
+  @override
+  void didUpdateWidget(covariant _TrackedVerseSlot oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.verseIndex != widget.verseIndex &&
+        oldWidget.registry[oldWidget.verseIndex] == context) {
+      oldWidget.registry.remove(oldWidget.verseIndex);
+    }
+    widget.registry[widget.verseIndex] = context;
+  }
+
+  @override
+  void dispose() {
+    if (widget.registry[widget.verseIndex] == context) {
+      widget.registry.remove(widget.verseIndex);
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
 }

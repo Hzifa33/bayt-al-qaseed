@@ -25,6 +25,10 @@ void main() {
           ArabicNormalizer.normalize('سَئِ\u200fمتُ فُؤَادَ الْمُؤْمِنِ'),
           equals('سئمت فؤاد المؤمن'),
         );
+        expect(
+          ArabicNormalizer.normalize('تُری\u061c کَیفَ ﻻ أَنسى ﻷَجلِك'),
+          equals('تري كيف لا انسي لاجلك'),
+        );
       },
     );
 
