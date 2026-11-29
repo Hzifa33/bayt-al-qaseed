@@ -178,7 +178,7 @@ class _PoemReaderScreenState extends ConsumerState<PoemReaderScreen> {
         // One quiet post-settle correction if variable row heights shifted the
         // target noticeably off vertical center during the scroll animation.
         final postCtx = _resolveMountedVerseContext(targetIndex);
-        if (postCtx != null) {
+        if (postCtx != null && postCtx.mounted) {
           final ro = postCtx.findRenderObject();
           if (ro is RenderBox && ro.hasSize) {
             final viewportH = MediaQuery.sizeOf(context).height;
