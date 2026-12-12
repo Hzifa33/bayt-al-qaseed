@@ -9,7 +9,7 @@
 <p>
   <a href="https://github.com/Hzifa33/bayt-al-qaseed/releases/tag/v1.0.0"><img src="docs/assets/badges/hero-release.png" width="160" height="28" alt="الإصدار الرسمي v1.0.0" /></a>
   <a href="https://hzifa33.com/bayt-al-qaseed/"><img src="docs/assets/badges/hero-website.png" width="193" height="28" alt="الموقع الرسمي hzifa33.com" /></a>
-  <a href="https://github.com/Hzifa33/bayt-al-qaseed-dataset"><img src="docs/assets/badges/hero-dataset.png" width="248" height="28" alt="قاعدة البيانات للمطوّرين — Open Dataset" /></a>
+  <a href="https://github.com/Hzifa33/bayt-al-qaseed-dataset"><img src="docs/assets/badges/hero-dataset.png" width="169" height="28" alt="قاعدة البيانات للمطوّرين" /></a>
   <a href="https://github.com/Hzifa33/bayt-al-qaseed/releases/tag/v1.0.0"><img src="docs/assets/badges/hero-android.png" width="170" height="28" alt="أندرويد ١٥ — 16KB Ready" /></a>
   <a href="https://github.com/Hzifa33/bayt-al-qaseed/releases/tag/v1.0.0"><img src="docs/assets/badges/hero-offline.png" width="153" height="28" alt="دون إنترنت — ١٠٠٪ محلي" /></a>
 </p>
@@ -142,18 +142,12 @@
 
 <a id="dataset"></a>
 
-## <img src="docs/assets/icons/database.svg" width="22" height="22" alt="" /> &nbsp;قاعدة البيانات المفتوحة للمطوّرين (Open Dataset)
+## <img src="docs/assets/icons/database.svg" width="22" height="22" alt="" /> &nbsp;قاعدة البيانات للمطوّرين
 
-هل تبني تطبيقاً أو موقعاً أو مشروع ذكاء اصطناعي (`Arabic NLP / LLM`) وتريد الاستفادة من موسوعة **بيت القصيد** الكاملة (**٥٫٦٢ مليون بيت · ٣٣٨ ألف قصيدة · ١٧٬٢٤٤ شاعراً**)?
+تتوفّر قاعدة بيانات الموسوعة في مستودعٍ مستقلّ موجَّهٍ للمطوّرين والباحثين بصيغ متعدّدة (`SQLite` و`JSON` و`JSONL` و`Parquet` و`CSV`)، مرفقةً بمخطّطات قواعد البيانات ومكتبات قراءة جاهزة للاستخدام المباشر في التطبيقات ومشاريع معالجة اللغة العربية.
 
-خصّصنا مستودعاً عاماً مستقلاً ومُؤتمتاً بالكامل للمبرمجين والباحثين: **[`Hzifa33/bayt-al-qaseed-dataset`](https://github.com/Hzifa33/bayt-al-qaseed-dataset)**
-
-- **صيغ متعددة جاهزة ومُحوَّلة آلياً عبر GitHub Actions:** `SQLite Plain (UTF-8 + FTS5)` · `SQLite Compact` · `JSONL / NDJSON` · `JSON مقسّم لـ ١٣ عصراً` · `Apache Parquet` · `CSV` · `PostgreSQL / MySQL DDL` · `LLM Plain Text`.
-- **أدوات ومكتبات جاهزة (Zero-Dependency SDKs):** مكتبات `Python` و`JavaScript / TypeScript` و`Dart`، ومخطّطات `JSON Schema`، وأمثلة عملية لـ `DuckDB` و`Hugging Face` و`Node.js API`، بالإضافة إلى عيّنات وجداول تصنيفات جاهزة للتصفّح الفوري.
-
-<p align="center">
-  <a href="https://github.com/Hzifa33/bayt-al-qaseed-dataset"><img src="docs/assets/badges/hero-dataset.png" width="248" height="28" alt="تصفّح مستودع قاعدة البيانات للمطوّرين — Hzifa33/bayt-al-qaseed-dataset" /></a>
-</p>
+- <img src="docs/assets/icons/database.svg" width="16" height="16" alt="" /> &nbsp;**مستودع البيانات:** [Hzifa33/bayt-al-qaseed-dataset](https://github.com/Hzifa33/bayt-al-qaseed-dataset)
+- <img src="docs/assets/icons/download.svg" width="16" height="16" alt="" /> &nbsp;**التحميل المباشر:** [صفحة الإصدار (`v1.0.0`)](https://github.com/Hzifa33/bayt-al-qaseed-dataset/releases/tag/v1.0.0)
 
 ---
 
@@ -218,7 +212,7 @@ flutter build apk --release --split-per-abi
 
 <p>
   <a href="https://hzifa33.com/bayt-al-qaseed/"><img src="docs/assets/badges/footer-site.png" width="150" height="22" alt="صفحة التطبيق — hzifa33.com" /></a>
-  <a href="https://github.com/Hzifa33/bayt-al-qaseed-dataset"><img src="docs/assets/badges/footer-dataset.png" width="169" height="22" alt="مستودع البيانات المفتوح — Dataset" /></a>
+  <a href="https://github.com/Hzifa33/bayt-al-qaseed-dataset"><img src="docs/assets/badges/footer-dataset.png" width="131" height="22" alt="قاعدة البيانات للمطوّرين" /></a>
   <a href="https://github.com/Hzifa33/bayt-al-qaseed/releases/tag/v1.0.0"><img src="docs/assets/badges/footer-release.png" width="124" height="22" alt="صفحة الإصدار — v1.0.0" /></a>
   <a href="https://hzifa33.com"><img src="docs/assets/badges/footer-dev.png" width="144" height="22" alt="موقع المطوّر — hzifa33.com" /></a>
 </p>
